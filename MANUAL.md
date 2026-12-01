@@ -4,7 +4,8 @@ Recomendador de estructuras de crédito sobre **DAX 40 (ODAX)** y **EURO STOXX 5
 Todo el cálculo es determinista y verificable; el LLM (opcional) solo redacta sobre
 números ya calculados.
 
-> v2.2 — motor determinista, datos manuales y estructuras de crédito y débito. Ver [Cambios frente a la v1](#cambios-frente-a-la-v1).
+> v2.3 — **datos reales de Eurex** (settlement EOD: IV y prima por strike) sobre el motor
+> determinista de la v2.2. Ver [Datos de Eurex](#datos-reales-de-eurex-por-defecto-desde-la-23).
 
 ---
 
@@ -15,9 +16,11 @@ Para cada índice y vencimiento:
 1. **Calendario real de Eurex**: festivos oficiales, mensual = tercer viernes con
    *rollback* al día hábil anterior, semanales por semana del mes, hora exacta de
    vencimiento (ODAX 13:00 CET, OESX 12:00 CET) y DTE en fracción de día.
-2. **Primas teóricas** con Black-Scholes sobre el forward, con **superficie de
-   volatilidad** (nivel ATM + pendiente de skew) y **dividendo** (0% en el DAX, que es
-   índice de rendimiento total; ~3% en el EURO STOXX 50, que es índice de precios).
+2. **Primas y volatilidad**: por defecto se usan las del **settlement oficial de Eurex**
+   (IV resuelta por strike contra el forward implícito, skew real y prima real de cada
+   pata). En modo manual se cae a Black-Scholes sobre el forward con una superficie
+   paramétrica (ATM + skew lineal) y **dividendo** (0% en el DAX, que es índice de
+   rendimiento total; ~3% en el EURO STOXX 50, que es índice de precios).
 3. **Estructuras construidas por delta objetivo**, no por rejilla, y evaluadas todas
    con la misma vara:
 
@@ -69,8 +72,11 @@ no regala ventaja. La ventaja, si existe, viene del diferencial IV/RV y del skew
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 
-# La IV se copia de tu bróker, en % tal cual (25.6) o en fracción (0.256)
-python main.py --expiry semanal --iv DAX=25.6 --iv STOXX=22.0 --no-llm
+# Por defecto: cadena real de Eurex (settlement EOD), sin teclear nada
+python main.py --expiry semanal --no-llm
+
+# Modo manual: la IV se copia de tu bróker, en % tal cual (25.6) o en fracción (0.256)
+python main.py --expiry semanal --source manual --iv DAX=25.6 --iv STOXX=22.0 --no-llm
 
 # Con vol realizada esperada: decide si conviene comprar o vender prima
 python main.py --expiry semanal --iv DAX=25.6 --rv DAX=32 --no-llm   # sesgo comprar
@@ -88,15 +94,38 @@ python main.py --min-pop 0.75 --max-width 4
 ```
 
 Opciones: `--index DAX,STOXX`, `--expiry semanal|mensual|2m|3m`,
-`--spot DAX=25000`, `--iv DAX=25.6`, `--no-llm`, `--json`, `--min-pop`, `--max-width`.
+`--source eurex|manual`, `--spot DAX=25000`, `--iv DAX=25.6`, `--no-llm`, `--json`,
+`--min-pop`, `--max-width`.
 
 Sin `DEEPSEEK_API_KEY` la herramienta funciona igual: muestra la tabla y avisa de que
 no hay redacción.
 
-### Datos manuales (modo por defecto, sin feed)
+### Datos reales de Eurex (por defecto desde la 2.3)
 
-No hay ninguna fuente de opciones conectada, y no hace falta: se introducen dos datos
-por índice.
+La app lee el **settlement oficial** de Eurex (API de reference data de Deutsche Börse,
+con la clave anónima que publica Eurex) y de ahí saca todo:
+
+| Dato | Cómo se obtiene |
+|---|---|
+| Spot y sesión | el forward implícito por paridad put-call se compara con los cierres de Yahoo: la fecha cuyo cierre lo reproduce es la sesión del settlement |
+| IV por strike | cada `SettlementPrice` se resuelve contra ese forward; se descartan las primas con IV fuera de 3 %–250 % o sin sentido en la paridad |
+| Prima de cada pata | el settlement real de ese strike; si el strike no está listado se interpola la IV entre los vecinos |
+| ATM y skew | IV ATM = la del forward; el skew es el **real** de la cadena, no una pendiente paramétrica |
+
+Lo que **no** da: no es intradía (Eurex publica el settlement al cierre de la sesión) y
+no hay bid/ask ni open interest. Cada cifra lleva su procedencia: `eurex:ODAX 2026-11-30`.
+
+Los productos del API son `ODAX` y `OESX` **para todas sus expiraciones**, incluidas las
+semanales: `ODX1`..`ODX5` son códigos de negociación y no existen en el API de datos
+(comprobado: 0 filas).
+
+Si el API no responde o no hay settlement, el índice sale con error explícito
+(`422` en la API) y la web ofrece rellenar la IV a mano; nunca se inventa un precio.
+
+### Datos manuales (alternativa)
+
+Con `--source manual` (o `DEFAULT_SOURCE=manual`) no se consulta ninguna cadena: se
+introducen dos datos por índice, como en la v2.2.
 
 | Dato | De dónde sale | Nota |
 |---|---|---|
@@ -155,6 +184,10 @@ llega por `http://127.0.0.1:8001` sin abrir puertos en el cortafuegos.
 |---|---|---|
 | `DEEPSEEK_API_KEY` | — | sin ella no hay redacción (la tabla funciona igual) |
 | `LLM_MODEL` / `LLM_BASE_URL` / `LLM_TIMEOUT` | `deepseek-chat` / api.deepseek.com / 90 | proveedor del LLM |
+| `DEFAULT_SOURCE` | `eurex` | fuente por defecto: `eurex` (cadena real) o `manual` (IV del bróker) |
+| `EUREX_API_KEY` | clave anónima | clave personal de Deutsche Börse si se necesita más cuota |
+| `EUREX_CACHE_TTL` | `900` | segundos que se cachea una cadena (el settlement cambia una vez al día) |
+| `EUREX_INFER_SESSION` | `1` | `0` = no consulta Yahoo para fechar la sesión (usa el día hábil anterior) |
 | `IV_PROVIDER` | `none` | `none` = IV manual, sin red; `yahoo` = intentarla (hoy 404) |
 | `SPOT_PROVIDER` | `yahoo` | `yahoo` precarga el contado; `manual` no sale a internet |
 | `REALIZED_VOL_FACTOR` | `0.90` | vol realizada asumida = IV × este factor cuando no aportas RV |
@@ -209,18 +242,19 @@ ranking de 2 por clase, validación de la API, auth por token y acotado de sesio
 
 ## 7. Límites conocidos (honestos)
 
-1. **No hay cadena de opciones real.** Las primas son teóricas: no hay bid/ask, ni
-   open interest, ni volumen, ni IV por strike. La superficie es paramétrica (ATM +
-   skew lineal). Para operar de verdad hace falta una fuente de datos de Eurex
-   (IBKR, Eurex MD+S EOD, o export del bróker).
+1. **El settlement es EOD, no intradía.** Los precios son los del cierre liquidado por
+   Eurex (sesión anterior a la consulta), sin bid/ask ni open interest: sirve para
+   decidir con cierre, no para perseguir un precio en vivo. Para intradía hace falta
+   bróker con API (IBKR) o MD+S.
 2. **El margen es una estimación** (máx pérdida del spread). Eurex liquida con PRMS
    por cartera: el capital real puede ser menor.
 3. **Sin comisiones ni horquilla.** En alas semanales la horquilla puede ser una parte
    grande de la prima teórica.
 4. **No hay calendarios** (diagonal/calendar spread): requieren estructura temporal de
    volatilidad, que hoy no se modela.
-5. **La IV de mercado no está automatizada**: Yahoo dejó de servir VDAX/VSTOXX. La app
-   lo dice explícitamente y pide la IV del bróker.
+5. **La IV viene de la cadena, no de un índice de volatilidad**: Yahoo dejó de servir
+   VDAX/VSTOXX. La IV ATM que se enseña es la del vencimiento elegido (settlement), que
+   es la que manda para valorar; el VDAX a 30 días sigue siendo externo.
 6. **No es asesoramiento financiero.**
 
 ---

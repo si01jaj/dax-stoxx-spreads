@@ -42,6 +42,15 @@ class VolSurface:
     def with_atm(self, atm: float) -> VolSurface:
         return VolSurface(atm, self.skew, self.skew_power, self.min_iv, self.max_iv)
 
+    def real_price(self, kind: Kind, strike: float) -> float | None:
+        """Precio de mercado de esa pata, si la superficie lo trae.
+
+        La paramétrica no lo tiene (None); `eurex_data.ChainSnapshot` devuelve
+        el settlement real del strike, que es lo que permite enseñar el crédito
+        verdadero en vez de uno teórico.
+        """
+        return None
+
     def iv(self, S: float, K: float, T: float, r: float, q: float) -> float:
         if T <= 0 or self.atm <= 0:
             return max(self.atm, self.min_iv)

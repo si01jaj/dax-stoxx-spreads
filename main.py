@@ -15,8 +15,10 @@ import json
 import os
 import sys
 from datetime import UTC, datetime
+from typing import cast
 
 from eurex_calendar import SPECS, ExpiryKind, select_contract
+from eurex_data import EurexChainError, build_chain_snapshot
 from marketdata import build_snapshot
 from pricing import VolSurface
 from structures import (
@@ -28,6 +30,9 @@ from structures import (
 )
 
 INDICES = ("DAX", "STOXX")
+# "eurex": cadena real del settlement · "manual": IV tecleada desde el bróker.
+SOURCES = ("eurex", "manual")
+DEFAULT_SOURCE = os.getenv("DEFAULT_SOURCE", "eurex").strip().lower()
 
 # tipo de UI -> (tipo de vencimiento, vencimientos a saltar)
 EXPIRY_MAP: dict[str, tuple[ExpiryKind, int]] = {
@@ -93,8 +98,17 @@ def run_analysis(
     skew: float | None = None,
     config: CandidateConfig | None = None,
     now: datetime | None = None,
+    source: str = "manual",
 ) -> dict:
-    """Analiza los índices pedidos y devuelve el payload completo (JSON-ready)."""
+    """Analiza los índices pedidos y devuelve el payload completo (JSON-ready).
+
+    `source`: "manual" (IV del bróker, comportamiento histórico) o "eurex"
+    (cadena real del settlement: IV y primas por strike). El motor no sale a la
+    red por su cuenta, así que el defecto sigue siendo manual; la API y la CLI
+    eligen "eurex" salvo que DEFAULT_SOURCE diga otra cosa.
+    """
+    if source not in SOURCES:
+        raise ValueError(f"source inválido '{source}' (usa {', '.join(SOURCES)})")
     if expiry_type not in EXPIRY_MAP:
         raise ValueError(f"expiry_type inválido '{expiry_type}' (usa {', '.join(EXPIRY_MAP)})")
     kind, skip = EXPIRY_MAP[expiry_type]
@@ -106,6 +120,7 @@ def run_analysis(
     payload: dict = {
         "generated_at": now.isoformat(timespec="seconds"),
         "expiry_type": expiry_type,
+        "source": source,
         "risk_free_rate": r,
         "vol_skew": sk,
         "markets": {},
@@ -117,67 +132,137 @@ def run_analysis(
         "disclaimer": DISCLAIMER,
     }
 
-    for index in indices:
-        spec = SPECS[index]
-        try:
-            snapshot = build_snapshot(index, (spot_overrides or {}).get(index), (iv_overrides or {}).get(index))
-            contract = select_contract(index, kind, now=now, months_ahead=skip)
-        except ValueError as exc:
-            payload["errors"][index] = str(exc)
-            continue
-
-        spot = snapshot.spot.value
-        atm_iv = snapshot.atm_iv.value
-        if spot is None or atm_iv is None:
-            payload["errors"][index] = "dato de mercado incompleto"
-            continue
-
-        rv_manual = (rv_overrides or {}).get(index)
-        source = "manual" if rv_manual else "assumed"
-        sigma_rw = float(rv_manual) if rv_manual else atm_iv * cfg.realized_vol_factor
-        regime = _regime(atm_iv, sigma_rw, source)
-
-        payload["markets"][index] = {
-            **snapshot.to_dict(),
-            "realized_vol": {"value": round(sigma_rw, 4), "source": source},
-            "regime": regime,
-        }
-        payload["warnings"].extend(snapshot.warnings)
-
-        dte_days = contract.days_to_expiry(now)
-        surface = VolSurface(atm=atm_iv, skew=sk)
-        expected_move = spot * surface.atm * (max(dte_days, 0.0) / 365.0) ** 0.5
-
-        payload["contracts"][index] = {
-            "ticker": contract.ticker,
-            "expiry": contract.expiry.isoformat(),
-            "kind": contract.kind,
-            "week": contract.week,
-            "expiry_time_cet": spec.expiry_time.strftime("%H:%M"),
-            "dte_days": round(dte_days, 3),
-            "expected_move": round(expected_move, 1),
-            "multiplier": spec.multiplier,
-            "strike_interval": spec.strike_interval,
-            "dividend_yield": spec.q,
-        }
-
-        candidates = build_candidates(
-            index, contract, spot, surface, r, cfg, sigma_realized=sigma_rw
-        )
-        accepted = rank(candidates, cfg)
-        rejected = [c for c in candidates if not c.accepted]
-        payload["candidates"][index] = [c.to_dict() for c in accepted]
-        payload["rejected"][index] = {
-            "count": len(rejected),
-            "top_reasons": _top_reasons(rejected),
-        }
-
-    payload["narrative"] = None
+    try:
+        for index in indices:
+            _analyse_index(
+                payload, index, kind=kind, skip=skip, now=now, r=r, sk=sk, cfg=cfg,
+                source=source, spot_overrides=spot_overrides, iv_overrides=iv_overrides,
+                rv_overrides=rv_overrides,
+            )
+    finally:
+        payload["narrative"] = None
     if use_llm and payload["candidates"]:
         import analyst
 
         payload["narrative"] = analyst.analyse(payload)
     return payload
+
+
+def _analyse_index(
+    payload: dict,
+    index: str,
+    *,
+    kind,
+    skip: int,
+    now: datetime,
+    r: float,
+    sk: float,
+    cfg: CandidateConfig,
+    source: str,
+    spot_overrides: dict | None,
+    iv_overrides: dict | None,
+    rv_overrides: dict | None,
+) -> None:
+    """Un libro: datos de mercado (manuales o cadena real de Eurex) y candidatas."""
+    spec = SPECS[index]
+    try:
+        contract = select_contract(index, kind, now=now, months_ahead=skip)
+    except ValueError as exc:
+        payload["errors"][index] = str(exc)
+        return
+
+    extra_contract: dict = {"data_source": source}
+    if source == "eurex":
+        try:
+            chain_snap = build_chain_snapshot(index, contract, r, now=now)
+        except EurexChainError as exc:
+            payload["errors"][index] = str(exc)
+            return
+        spot = chain_snap.spot
+        atm_iv = chain_snap.atm
+        # duck typing: la cadena implementa la interfaz de VolSurface (atm, iv, real_price)
+        surface: VolSurface = cast(VolSurface, chain_snap)
+        dte_days = float(chain_snap.dte_days)
+        extra_contract["session"] = chain_snap.session.isoformat()
+        stamp = now.isoformat(timespec="seconds")
+        market = {
+            "index": index,
+            "spot": {
+                "value": round(spot, 2),
+                "source": f"eurex:{chain_snap.product} {chain_snap.session.isoformat()}",
+                "asof": stamp,
+                "note": (
+                    "cierre de la sesión del settlement"
+                    if chain_snap.session_inferred
+                    else "derivado del forward implícito (sesión no verificada)"
+                ),
+            },
+            "atm_iv": {
+                "value": round(atm_iv, 4),
+                "source": (
+                    f"eurex:settlement {chain_snap.session.isoformat()} "
+                    f"({len(chain_snap.ivs)} strikes con IV)"
+                ),
+                "asof": stamp,
+                "note": "",
+            },
+            "warnings": chain_snap.warnings,
+            "chain": chain_snap.to_dict(),
+        }
+    else:
+        try:
+            snapshot = build_snapshot(
+                index, (spot_overrides or {}).get(index), (iv_overrides or {}).get(index)
+            )
+        except ValueError as exc:
+            payload["errors"][index] = str(exc)
+            return
+        spot, atm_iv = snapshot.spot.value, snapshot.atm_iv.value
+        if spot is None or atm_iv is None:
+            payload["errors"][index] = "dato de mercado incompleto"
+            return
+        surface = VolSurface(atm=atm_iv, skew=sk)
+        dte_days = contract.days_to_expiry(now)
+        market = snapshot.to_dict()
+
+    rv_manual = (rv_overrides or {}).get(index)
+    rv_source = "manual" if rv_manual else "assumed"
+    sigma_rw = float(rv_manual) if rv_manual else atm_iv * cfg.realized_vol_factor
+    regime = _regime(atm_iv, sigma_rw, rv_source)
+
+    payload["markets"][index] = {
+        **market,
+        "realized_vol": {"value": round(sigma_rw, 4), "source": rv_source},
+        "regime": regime,
+    }
+    payload["warnings"].extend(market.get("warnings") or [])
+
+    expected_move = spot * atm_iv * (max(dte_days, 0.0) / 365.0) ** 0.5
+
+    payload["contracts"][index] = {
+        "ticker": contract.ticker,
+        "expiry": contract.expiry.isoformat(),
+        "kind": contract.kind,
+        "week": contract.week,
+        "expiry_time_cet": spec.expiry_time.strftime("%H:%M"),
+        "dte_days": round(dte_days, 3),
+        "expected_move": round(expected_move, 1),
+        "multiplier": spec.multiplier,
+        "strike_interval": spec.strike_interval,
+        "dividend_yield": spec.q,
+        **extra_contract,
+    }
+
+    candidates = build_candidates(
+        index, contract, spot, surface, r, cfg, sigma_realized=sigma_rw
+    )
+    accepted = rank(candidates, cfg)
+    rejected = [c for c in candidates if not c.accepted]
+    payload["candidates"][index] = [c.to_dict() for c in accepted]
+    payload["rejected"][index] = {
+        "count": len(rejected),
+        "top_reasons": _top_reasons(rejected),
+    }
 
 
 def _top_reasons(rejected: list) -> list[dict]:
@@ -221,7 +306,8 @@ def render(payload: dict) -> None:
     console.print(
         Panel.fit(
             f"[bold cyan]Eurex — ODAX / OESX[/bold cyan]  vencimiento [bold]{payload['expiry_type']}[/bold]\n"
-            f"[dim]{payload['generated_at']} · r={payload['risk_free_rate']:.2%} · skew={payload['vol_skew']}[/dim]",
+            f"[dim]{payload['generated_at']} · r={payload['risk_free_rate']:.2%} · skew={payload['vol_skew']}"
+            f" · datos={payload.get('source', 'manual')}[/dim]",
             border_style="cyan",
         )
     )
@@ -339,6 +425,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--index", default="DAX,STOXX", help="DAX, STOXX o ambos separados por coma")
     parser.add_argument("--expiry", default="semanal", choices=sorted(EXPIRY_MAP), help="vencimiento objetivo")
     parser.add_argument("--spot", action="append", metavar="IDX=PRECIO", help="precio de contado manual")
+    parser.add_argument(
+        "--source",
+        choices=SOURCES,
+        default=DEFAULT_SOURCE,
+        help="eurex = cadena real del settlement (por defecto); manual = IV del bróker",
+    )
     parser.add_argument("--iv", action="append", metavar="IDX=IV", help="IV ATM del bróker (25.6 o 0.256)")
     parser.add_argument(
         "--rv",
@@ -372,6 +464,7 @@ def main(argv: list[str] | None = None) -> int:
             rv_overrides=_parse_pairs(args.rv, percent=True),
             use_llm=not args.no_llm,
             config=cfg,
+            source=args.source,
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -27,9 +27,13 @@ from pydantic import BaseModel, Field, field_validator
 
 import main as engine
 import marketdata
+from eurex_data import EurexChainError, build_chain_snapshot
 
-VERSION = "2.2.2"
+VERSION = "2.3.0"
 APP_TOKEN = os.getenv("APP_TOKEN", "")
+# Fuente por defecto: cadena real de Eurex; "manual" exige teclear la IV.
+SOURCE_DEFAULT = os.getenv("DEFAULT_SOURCE", "eurex").strip().lower()
+SOURCE_DEFAULT_OK = SOURCE_DEFAULT if SOURCE_DEFAULT in ("eurex", "manual") else "eurex"
 _cors = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -51,6 +55,7 @@ def require_token(x_app_token: str | None = Header(default=None)) -> None:
 
 
 ExpiryType = Literal["semanal", "mensual", "2m", "3m"]
+SourceType = Literal["eurex", "manual"]
 
 
 class AnalyzeRequest(BaseModel):
@@ -63,6 +68,7 @@ class AnalyzeRequest(BaseModel):
     dax_rv: float | None = Field(default=None, gt=0.01, le=3.0, description="vol realizada esperada")
     stoxx_rv: float | None = Field(default=None, gt=0.01, le=3.0)
     narrative: bool = True
+    source: SourceType = SOURCE_DEFAULT_OK
     min_pop: float | None = Field(default=None, ge=0.5, le=0.99)
     session_id: str = Field(default="default", max_length=64)
 
@@ -141,6 +147,8 @@ def health() -> dict:
         "iv_fallback": marketdata.ALLOW_IV_FALLBACK,
         "iv_provider": marketdata.IV_PROVIDER,
         "spot_provider": marketdata.SPOT_PROVIDER,
+        "sources": ["eurex", "manual"],
+        "default_source": SOURCE_DEFAULT_OK,
     }
 
 
@@ -148,11 +156,14 @@ def health() -> dict:
 def defaults(
     expiry_type: ExpiryType = Query(default="semanal"),
     now: str | None = Query(default=None, description="ISO datetime para simular otra fecha"),
+    source: SourceType = Query(default=SOURCE_DEFAULT),
 ) -> dict:
     """Datos de partida del formulario. Devuelve lo que haya, sin inventar la IV.
 
-    No reutiliza run_analysis a propósito: aquí interesa el precio aunque falte
-    la volatilidad, para que el usuario solo tenga que teclear la IV del bróker.
+    Con `source=eurex` la foto sale del settlement (spot, IV ATM por strike y
+    sesión); si la cadena no llega, se avisa y se cae al modo manual sin
+    inventar nada. No reutiliza run_analysis a propósito: aquí interesa el dato
+    aunque falte la volatilidad.
     """
     from datetime import datetime
 
@@ -160,29 +171,60 @@ def defaults(
 
     kind, skip = engine.EXPIRY_MAP[expiry_type]
     ref = datetime.fromisoformat(now) if now else None
+    r_rate = float(os.getenv("RISK_FREE_RATE", "0.025"))
     markets: dict[str, dict] = {}
     contracts: dict[str, dict] = {}
     warnings: list[str] = []
     errors: dict[str, str] = {}
 
     for index in ("DAX", "STOXX"):
-        spot = marketdata.get_spot(index)
-        iv = marketdata.get_atm_iv(index)
-        markets[index] = {"spot": spot.to_dict(), "atm_iv": iv.to_dict()}
-        spot_value = spot.value
-        if spot_value is None:
-            errors[index] = spot.note or "sin precio"
-            continue
-        if not iv.ok:
-            warnings.append(f"{index}: {iv.note}" if iv.note else f"{index}: IV no disponible")
         try:
             contract = select_contract(index, kind, now=ref, months_ahead=skip)
         except ValueError as exc:
             errors[index] = str(exc)
             continue
         spec = engine.SPECS[index]
+        chain_info: dict | None = None
         dte = contract.days_to_expiry(ref)
-        em = round(spot_value * iv.value * (dte / 365.0) ** 0.5, 1) if iv.value is not None else None
+
+        if source == "eurex":
+            try:
+                snap = build_chain_snapshot(index, contract, r_rate)
+            except EurexChainError as exc:
+                warnings.append(f"{index}: {exc} — introduce la IV ATM a mano")
+            else:
+                chain_info = snap.to_dict()
+                dte = float(snap.dte_days)
+                markets[index] = {
+                    "spot": {
+                        "value": round(snap.spot, 2),
+                        "source": f"eurex:{snap.product} {snap.session.isoformat()}",
+                        "asof": snap.session.isoformat(),
+                        "note": "derivado del forward" if not snap.session_inferred else "",
+                    },
+                    "atm_iv": {
+                        "value": round(snap.atm, 4),
+                        "source": (
+                            f"eurex:settlement {snap.session.isoformat()} "
+                            f"({len(snap.ivs)} strikes)"
+                        ),
+                        "asof": snap.session.isoformat(),
+                        "note": "",
+                    },
+                    "chain": chain_info,
+                }
+
+        if chain_info is None:
+            spot = marketdata.get_spot(index)
+            iv = marketdata.get_atm_iv(index)
+            markets[index] = {"spot": spot.to_dict(), "atm_iv": iv.to_dict()}
+            if spot.value is None:
+                errors[index] = spot.note or "sin precio"
+                continue
+            if not iv.ok:
+                warnings.append(f"{index}: {iv.note}" if iv.note else f"{index}: IV no disponible")
+        em_iv = (markets[index]["atm_iv"].get("value") or 0.0)
+        em = round(markets[index]["spot"]["value"] * em_iv * (dte / 365.0) ** 0.5, 1)
         contracts[index] = {
             "ticker": contract.ticker,
             "expiry": contract.expiry.isoformat(),
@@ -191,11 +233,15 @@ def defaults(
             "expected_move": em,
             "multiplier": spec.multiplier,
             "dividend_yield": spec.q,
+            "data_source": "eurex" if chain_info else "manual",
         }
+        if chain_info:
+            contracts[index]["session"] = chain_info["session"]
 
     return {
         "version": VERSION,
         "expiry_type": expiry_type,
+        "source": source,
         "markets": markets,
         "contracts": contracts,
         "warnings": warnings,
@@ -217,6 +263,7 @@ def analyze(req: AnalyzeRequest) -> dict:
             rv_overrides={"DAX": req.dax_rv, "STOXX": req.stoxx_rv},
             use_llm=req.narrative,
             config=cfg,
+            source=req.source,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

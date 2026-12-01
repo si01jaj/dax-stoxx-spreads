@@ -264,12 +264,13 @@ ALL_KINDS = CREDIT_KINDS + DEBIT_KINDS
 def _leg(spot, strike, T, surface, r, q, kind, side) -> Leg:
     iv = surface.iv(spot, strike, T, r, q)
     g = greeks(spot, strike, T, iv, r, q, kind)
+    real = surface.real_price(kind, strike)      # settlement real si la superficie lo trae
     return Leg(
         side=side,
         kind=kind,
         strike=float(strike),
         iv=iv,
-        price=price(spot, strike, T, iv, r, q, kind),
+        price=float(real) if real is not None else price(spot, strike, T, iv, r, q, kind),
         delta=g["delta"],
         gamma=g["gamma"],
         theta=g["theta"],
@@ -567,18 +568,30 @@ def rank(candidates: list[Spread], cfg: CandidateConfig | None = None, include_r
     kinds_present = {c.kind for c in accepted}
     target = min(cfg.max_candidates, cfg.per_kind * len(kinds_present))
     picked: list[Spread] = []
-    seen: set[int] = set()
+    # Se deduplica por `id` (index-ticker-clase-strikes), no por identidad de objeto: con una
+    # rejilla de strikes estrecha (OESX, 25 puntos) dos deltas objetivo caen en el mismo strike
+    # y la tabla enseñaba la misma estructura dos veces.
+    seen: set[str] = set()
+
+    def _add(spread: Spread) -> bool:
+        if spread.id in seen or len(picked) >= cfg.max_candidates:
+            return False
+        picked.append(spread)
+        seen.add(spread.id)
+        return True
+
     for kind in ALL_KINDS:
-        for spread in [c for c in accepted if c.kind == kind][: cfg.per_kind]:
-            picked.append(spread)
-            seen.add(id(spread))
+        slots = 0
+        for spread in [c for c in accepted if c.kind == kind]:
+            if slots >= cfg.per_kind:
+                break
+            if _add(spread):
+                slots += 1
     if len(picked) < target:          # solo si alguna clase no tenía `per_kind` válidas
         for spread in accepted:
             if len(picked) >= target:
                 break
-            if id(spread) not in seen:
-                picked.append(spread)
-                seen.add(id(spread))
+            _add(spread)
     picked = picked[: cfg.max_candidates]
     picked.sort(key=lambda c: c.score, reverse=True)
     if include_rejected:

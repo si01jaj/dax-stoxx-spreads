@@ -1,5 +1,5 @@
 """Tests de construcción de estructuras: aritmética, POP, EV y dirección."""
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -21,8 +21,10 @@ from structures import (
 
 SPOT = 25000.0
 R = 0.025
-NOW = datetime(2026, 11, 23, 11, 0, tzinfo=UTC)
-CONTRACT = Contract("DAX", date(2026, 11, 27), "weekly", 4)          # ~4,04 días
+# Fechas relativas a hoy: un literal caduca y deja la suite en rojo sola (pasó con el
+# contrato del 27/11/2026, que al vencer dejó todas las candidatas con DTE 0).
+NOW = datetime.now(tz=UTC)
+CONTRACT = Contract("DAX", (NOW + timedelta(days=4)).date(), "weekly", 4)   # ~4 días
 DTE = CONTRACT.days_to_expiry(NOW)
 T = DTE / 365.0
 IV = 0.256
@@ -252,3 +254,16 @@ def test_stoxx_usa_dividendo():
     from eurex_calendar import SPECS
 
     assert SPECS["STOXX"].q > 0 and SPECS["DAX"].q == 0
+
+
+def test_el_ranking_deduplica_estructuras_identicas():
+    """Dos deltas que acaban en el mismo strike no pueden salir dos veces en la tabla.
+
+    Con la rejilla estrecha del OESX (25 puntos) dos deltas objetivo caen en el
+    mismo strike: la tabla enseñaba la misma estructura repetida.
+    """
+    args = _args()
+    a = bull_put_spread(short_delta=0.20, width_ticks=2, **args)
+    b = bull_put_spread(short_delta=0.20, width_ticks=2, **args)
+    assert a.id == b.id
+    assert len(rank([a, b], CandidateConfig())) == 1

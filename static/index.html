@@ -37,6 +37,14 @@
                 </select>
             </div>
             <div class="field">
+                <label for="source">Datos de mercado</label>
+                <select id="source">
+                    <option value="eurex">Eurex — settlement real (EOD)</option>
+                    <option value="manual">Manual — IV de mi bróker</option>
+                </select>
+                <span class="hint" id="source-hint">IV y primas por strike del settlement</span>
+            </div>
+            <div class="field">
                 <label>Redacción del analista (LLM)</label>
                 <label class="check"><input type="checkbox" id="narrative" checked> incluir texto</label>
             </div>
@@ -154,11 +162,31 @@ function el(tag, text, cls) {
     return node;
 }
 
+function fuente() {
+    const sel = $('source');
+    return sel ? sel.value : 'eurex';
+}
+
+function marcarManual(manual) {
+    for (const id of ['dax-iv', 'stoxx-iv', 'dax-price', 'stoxx-price']) {
+        const input = $(id);
+        if (input) input.disabled = !manual;
+    }
+    const hint = $('source-hint');
+    if (hint) {
+        hint.textContent = manual
+            ? 'teclea precio e IV de tu bróker'
+            : 'IV y primas por strike del settlement de Eurex';
+    }
+}
+
 async function loadDefaults() {
     const exp = $('expiry').value;
-    $('status').textContent = 'cargando datos de mercado…';
+    const src = fuente();
+    marcarManual(src === 'manual');
+    $('status').textContent = src === 'eurex' ? 'leyendo el settlement de Eurex…' : 'cargando datos de mercado…';
     try {
-        const r = await fetch('/api/defaults?expiry_type=' + exp, {headers: tokenHeaders()});
+        const r = await fetch('/api/defaults?expiry_type=' + exp + '&source=' + src, {headers: tokenHeaders()});
         const data = await r.json();
         if (!r.ok) throw new Error(typeof data.detail === 'string' ? data.detail : r.status);
         for (const [key, id] of [['DAX', 'dax'], ['STOXX', 'stoxx']]) {
@@ -172,9 +200,15 @@ async function loadDefaults() {
             $(id + '-iv-hint').textContent = iv === null ? 'manual: cópiala del bróker' : market.atm_iv.source;
         }
         const c = (data.contracts || {}).DAX || (data.contracts || {}).STOXX;
-        $('status').textContent = c
-            ? `${c.ticker} · vence ${c.expiry} · ${c.dte_days.toFixed(2)} días`
-            : '';
+        if (src === 'eurex' && c && c.data_source === 'manual') {
+            marcarManual(true);
+            $('status').textContent = 'Eurex no respondió: rellena precio e IV a mano';
+        } else {
+            const extra = c && c.session ? ` · settlement ${c.session}` : '';
+            $('status').textContent = c
+                ? `${c.ticker} · vence ${c.expiry} · ${c.dte_days.toFixed(2)} días${extra}`
+                : '';
+        }
     } catch (e) {
         $('status').textContent = 'sin datos de Yahoo: introduce precio e IV a mano';
     }
@@ -275,6 +309,10 @@ function bloqueIndice(index, data) {
     const chips = el('div', null, 'chips');
     chips.appendChild(el('span', `spot ${market.spot.value.toLocaleString('es-ES', {maximumFractionDigits: 1})}`, 'chip'));
     chips.appendChild(el('span', `IV ${pct(market.atm_iv.value)} (${market.atm_iv.source})`, 'chip'));
+    const origen = market.chain
+        ? `datos: eurex ${market.chain.session} · ${market.chain.strikes_with_iv} strikes`
+        : 'datos: manual (bróker)';
+    chips.appendChild(el('span', origen, 'chip'));
     chips.appendChild(el('span', `RV ${regime.realized_vol_pct ?? '—'}% (${regime.source})`, 'chip'));
     chips.appendChild(el('span', `sesgo: ${regime.bias}`, 'chip ' + (regime.bias === 'comprar' ? 'buy' : regime.bias === 'vender' ? 'sell' : '')));
     card.appendChild(chips);
@@ -301,10 +339,11 @@ async function analyze() {
     if ($('idx-stoxx').checked) indices.push('STOXX');
     if (!indices.length) { $('status').textContent = 'elige al menos un índice'; return; }
 
-    const missing = indices.filter((idx) => {
+    const src = fuente();
+    const missing = src === 'manual' ? indices.filter((idx) => {
         const field = $(idx === 'DAX' ? 'dax-iv' : 'stoxx-iv').value.trim();
         return field === '' || num(field) === null || num(field) <= 0;
-    });
+    }) : [];
     if (missing.length) {
         $('status').textContent = `falta la IV ATM de ${missing.join(' y ')} — introdúcela desde tu bróker`;
         for (const idx of missing) $(idx === 'DAX' ? 'dax-iv' : 'stoxx-iv').focus();
@@ -315,6 +354,7 @@ async function analyze() {
     const body = {
         indices,
         expiry_type: $('expiry').value,
+        source: src,
         dax_price: num($('dax-price').value),
         dax_iv: iv('dax-iv'),
         dax_rv: iv('dax-rv'),
@@ -412,6 +452,7 @@ async function sendChat() {
 
 $('run').addEventListener('click', analyze);
 $('expiry').addEventListener('change', loadDefaults);
+$('source').addEventListener('change', loadDefaults);
 $('chat-send').addEventListener('click', sendChat);
 $('chat-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendChat(); });
 loadDefaults();
