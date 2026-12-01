@@ -10,7 +10,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY eurex_calendar.py pricing.py structures.py marketdata.py analyst.py main.py api.py ./
+COPY eurex_calendar.py eurex_data.py pricing.py structures.py marketdata.py analyst.py main.py api.py ./
 COPY static/ ./static/
 
 RUN useradd --create-home --uid 10001 appuser \

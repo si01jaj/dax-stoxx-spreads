@@ -15,6 +15,7 @@ BODY = {
     "stoxx_price": 6000.0,
     "stoxx_iv": 0.20,
     "narrative": False,
+    "source": "manual",
 }
 
 
@@ -127,7 +128,10 @@ def test_sin_iv_y_sin_fallback_devuelve_422(client, monkeypatch):
     monkeypatch.setattr(marketdata, "get_atm_iv", lambda index, override=None: marketdata.Quote(None, "missing", note="sin IV"))
     monkeypatch.setattr(marketdata, "ALLOW_IV_FALLBACK", False)
     marketdata.clear_cache()
-    r = client.post("/api/analyze", json={"expiry_type": "semanal", "narrative": False})
+    r = client.post(
+        "/api/analyze",
+        json={"expiry_type": "semanal", "narrative": False, "source": "manual"},
+    )
     assert r.status_code == 422
     assert "IV" in str(r.json()["detail"])
 
@@ -137,7 +141,10 @@ def test_fallback_iv_marcado_como_asumido(client, monkeypatch):
     monkeypatch.setattr(marketdata, "get_atm_iv", lambda index, override=None: marketdata.Quote(None, "missing"))
     monkeypatch.setattr(marketdata, "ALLOW_IV_FALLBACK", True)
     marketdata.clear_cache()
-    payload = client.post("/api/analyze", json={"indices": ["DAX"], "narrative": False}).json()
+    payload = client.post(
+        "/api/analyze",
+        json={"indices": ["DAX"], "narrative": False, "source": "manual"},
+    ).json()
     assert payload["markets"]["DAX"]["atm_iv"]["source"] == "assumed"
     assert any("ASUMIDA" in w for w in payload["warnings"])
 
@@ -174,10 +181,112 @@ def test_defaults_devuelve_precio_aunque_falte_la_iv(client, monkeypatch):
     monkeypatch.setattr(marketdata, "get_spot", lambda index, override=None: marketdata.Quote(25000.0, "manual"))
     monkeypatch.setattr(marketdata, "get_atm_iv", lambda index, override=None: marketdata.Quote(None, "missing", note="sin IV en Yahoo"))
     marketdata.clear_cache()
-    r = client.get("/api/defaults")
+    r = client.get("/api/defaults?source=manual")
     assert r.status_code == 200
     data = r.json()
     assert data["markets"]["DAX"]["spot"]["value"] == 25000.0
     assert data["markets"]["DAX"]["atm_iv"]["value"] is None
     assert any("DAX" in w and "IV" in w for w in data["warnings"])
     assert "DAX" in data["contracts"]
+
+
+# --------------------------------------------------------------------------- #
+# Fuente Eurex: cadena sintética, sin red (misma receta que test_eurex_data)
+# --------------------------------------------------------------------------- #
+def _cadena_sintetica(index, contract, r=0.025, now=None, closes=None):
+    """ChainSnapshot con una superficie conocida: sustituye la llamada a Eurex."""
+    from datetime import date
+
+    from eurex_data import snapshot_from_rows
+    from pricing import VolSurface, price
+
+    expi = contract.expiry
+    sesion = date(2026, 11, 30)
+    spot = 25100.0 if index == "DAX" else 6100.0
+    t = max((expi - sesion).days, 1) / 365.0
+    surface = VolSurface(atm=0.22, skew=0.0217)
+    rows = []
+    tick = contract.spec.strike_interval
+    for k in [spot * f for f in (0.94, 0.96, 0.98, 0.99, 1.00, 1.01, 1.02, 1.04, 1.06)]:
+        strike = round(k / tick) * tick
+        for kind, cp in (("call", "C"), ("put", "P")):
+            iv = surface.iv(spot, strike, t, r, contract.spec.q)
+            rows.append({
+                "Product": contract.spec.prefix, "CallPut": cp, "Strike": strike,
+                "SettlementPrice": round(price(spot, strike, t, iv, r, contract.spec.q, kind), 2),
+                "OptionsDelta": None,
+            })
+    return snapshot_from_rows(
+        index, contract, rows, sesion.isoformat(), r, contract.spec.q,
+        closes={sesion.isoformat(): spot},
+    )
+
+
+def test_por_defecto_usa_la_cadena_de_eurex(client, monkeypatch):
+    monkeypatch.setattr(engine, "build_chain_snapshot", _cadena_sintetica)
+    r = client.post("/api/analyze", json={"indices": ["DAX"], "narrative": False})
+    assert r.status_code == 200, r.text
+    payload = r.json()
+    assert payload["source"] == "eurex"
+    market = payload["markets"]["DAX"]
+    assert market["spot"]["source"].startswith("eurex:ODAX")
+    assert market["atm_iv"]["value"] == pytest.approx(0.22, abs=0.02)
+    assert market["chain"]["strikes_with_iv"] >= 8
+    contract = payload["contracts"]["DAX"]
+    assert contract["data_source"] == "eurex"
+    assert contract["session"] == "2026-11-30"
+    assert contract["dte_days"] >= 1
+
+
+def test_eurex_usa_el_settlement_como_prima_de_la_pata(client, monkeypatch):
+    """El crédito sale del settlement real, no de un Black-Scholes paralelo."""
+    monkeypatch.setattr(engine, "build_chain_snapshot", _cadena_sintetica)
+    payload = client.post(
+        "/api/analyze", json={"indices": ["DAX"], "narrative": False, "min_pop": 0.5}
+    ).json()
+    snap = _cadena_sintetica(*_contrato_dax())
+    comprobadas = 0
+    for row in payload["candidates"]["DAX"]:
+        for leg in row["legs"]:
+            real = snap.real_price(
+                "call" if leg["kind"].lower().startswith("c") else "put", leg["strike"]
+            )
+            if real is not None:
+                comprobadas += 1
+                assert leg["price"] == pytest.approx(real, abs=0.01)
+    assert comprobadas > 0, "ninguna pata cayó en un strike listado: el test no prueba nada"
+
+
+def _contrato_dax():
+    from eurex_calendar import select_contract
+
+    contract = select_contract("DAX", "weekly")
+    return "DAX", contract
+
+
+def test_eurex_sin_cadena_devuelve_422(client, monkeypatch):
+    from eurex_data import EurexChainError
+
+    def _boom(*a, **k):
+        raise EurexChainError("Eurex no publica cadenas con settlement para ODAX")
+
+    monkeypatch.setattr(engine, "build_chain_snapshot", _boom)
+    r = client.post("/api/analyze", json={"indices": ["DAX"], "narrative": False})
+    assert r.status_code == 422
+    assert "Eurex" in str(r.json()["detail"])
+
+
+def test_defaults_eurex_trae_la_foto_del_settlement(client, monkeypatch):
+    monkeypatch.setattr(api, "build_chain_snapshot", _cadena_sintetica)
+    data = client.get("/api/defaults?source=eurex").json()
+    dax = data["markets"]["DAX"]
+    assert dax["spot"]["source"].startswith("eurex:ODAX")
+    assert dax["atm_iv"]["value"] == pytest.approx(0.22, abs=0.02)
+    assert data["contracts"]["DAX"]["data_source"] == "eurex"
+    assert data["contracts"]["DAX"]["session"] == "2026-11-30"
+
+
+def test_health_publica_las_fuentes(client):
+    body = client.get("/api/health").json()
+    assert body["sources"] == ["eurex", "manual"]
+    assert body["default_source"] in body["sources"]
