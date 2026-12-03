@@ -4,6 +4,10 @@ Recomendador de estructuras de crédito sobre **DAX 40 (ODAX)** y **EURO STOXX 5
 Todo el cálculo es determinista y verificable; el LLM (opcional) solo redacta sobre
 números ya calculados.
 
+> v2.3.1 — corrige la fecha del settlement: se fecha en el **día hábil anterior** a la
+> consulta. Antes se elegía el cierre de Yahoo que mejor reproducía el forward y en un
+> índice plano ganaba uno de hacía dos semanas: el STOXX publicaba 8 % de IV con 15 % real.
+>
 > v2.3 — **datos reales de Eurex** (settlement EOD: IV y prima por strike) sobre el motor
 > determinista de la v2.2. Ver [Datos de Eurex](#datos-reales-de-eurex-por-defecto-desde-la-23).
 
@@ -107,7 +111,7 @@ con la clave anónima que publica Eurex) y de ahí saca todo:
 
 | Dato | Cómo se obtiene |
 |---|---|
-| Spot y sesión | el forward implícito por paridad put-call se compara con los cierres de Yahoo: la fecha cuyo cierre lo reproduce es la sesión del settlement |
+| Spot y sesión | el settlement es el cierre EOD del **día hábil anterior** a la consulta: se comprueba que ese cierre de Yahoo reproduce el forward implícito por paridad put-call y solo se busca en los días previos si no lo hace (nunca más de 7 días atrás, ni el cierre del propio día) |
 | IV por strike | cada `SettlementPrice` se resuelve contra ese forward; se descartan las primas con IV fuera de 3 %–250 % o sin sentido en la paridad |
 | Prima de cada pata | el settlement real de ese strike; si el strike no está listado se interpola la IV entre los vecinos |
 | ATM y skew | IV ATM = la del forward; el skew es el **real** de la cadena, no una pendiente paramétrica |

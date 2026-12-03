@@ -48,12 +48,16 @@ def _contract(kind="weekly", week=1):
     return Contract("DAX", EXPIRY, kind, week)
 
 
+def _closes():
+    return {"2026-11-25": CLOSE - 420, "2026-11-26": CLOSE - 210,
+            "2026-11-27": CLOSE - 95, "2026-11-30": CLOSE,
+            "2026-12-01": CLOSE + 180}
+
+
 def _snap(rows=None, closes=None, spot=CLOSE):
     rows = _rows(spot=spot) if rows is None else rows
     if closes is None:
-        closes = {"2026-11-25": CLOSE - 420, "2026-11-26": CLOSE - 210,
-                  "2026-11-27": CLOSE - 95, "2026-11-30": CLOSE,
-                  "2026-12-01": CLOSE + 180}
+        closes = _closes()
     return ed.snapshot_from_rows("DAX", _contract(), rows, API_DATE, R, Q, closes=closes)
 
 
@@ -93,6 +97,31 @@ def test_sin_cierres_avisa_y_usa_el_forward():
     assert snap.session_inferred is False
     assert snap.session == SESSION          # día de negociación anterior a la consulta
     assert any("no verificada" in w for w in snap.warnings)
+
+
+def test_no_fecha_el_settlement_con_un_cierre_viejo():
+    """Regresión del 2026-12-03: el STOXX salía al 8 % porque la sesión se fechó
+    dos semanas atrás. En un índice plano un cierre viejo reproduce el forward
+    con un error aún menor que el del día hábil anterior, y alargaba el DTE: la
+    IV se resolvía con una T falsa.
+    """
+    t_viejo = (EXPIRY - date(2026, 11, 17)).days / 365.0
+    closes = dict(_closes())
+    closes["2026-11-17"] = CLOSE * 2.718281828459045 ** (-(R - Q) * t_viejo)  # ajuste exacto
+    fit = ed._infer_session(EXPIRY, CLOSE, R, Q, closes, api_day=date(2026, 12, 1))
+    assert fit is not None and fit["session"] == SESSION.isoformat()
+    snap = _snap(closes=closes)
+    assert snap.session == SESSION
+    assert snap.dte_days == pytest.approx(4.0)
+
+
+def test_el_cierre_del_dia_de_la_consulta_no_es_la_sesion():
+    """El settlement es EOD del día anterior: el cierre de hoy (intradía en Yahoo)
+    no puede fechar la cadena aunque ajuste mejor."""
+    closes = dict(_closes())
+    closes["2026-12-01"] = CLOSE * 1.002      # el mejor ajuste de todos
+    snap = _snap(closes=closes)
+    assert snap.session == SESSION
 
 
 # --------------------------------------------------------------------------- #

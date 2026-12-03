@@ -29,7 +29,7 @@ import main as engine
 import marketdata
 from eurex_data import EurexChainError, build_chain_snapshot
 
-VERSION = "2.3.0"
+VERSION = "2.3.1"
 APP_TOKEN = os.getenv("APP_TOKEN", "")
 # Fuente por defecto: cadena real de Eurex; "manual" exige teclear la IV.
 SOURCE_DEFAULT = os.getenv("DEFAULT_SOURCE", "eurex").strip().lower()

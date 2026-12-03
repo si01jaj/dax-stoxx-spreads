@@ -181,23 +181,63 @@ def _yahoo_closes(index: str, symbols: dict[str, str], timeout: int = 20) -> dic
 
 
 def _infer_session(
-    expiry: dt.date, forward: float, r: float, q: float, closes: dict[str, float]
+    expiry: dt.date,
+    forward: float,
+    r: float,
+    q: float,
+    closes: dict[str, float],
+    api_day: dt.date | None = None,
+    max_days_back: int = 7,
 ) -> dict | None:
-    """Fecha cuyo cierre reproduce el forward implícito del settlement."""
-    best: dict | None = None
+    """Fecha del settlement y cierre que lo explica.
+
+    El API sirve el settlement EOD de la **última sesión cerrada**, así que la
+    fecha candidata es `previous_trading_day(api_day)` y basta comprobar que su
+    cierre reproduce el forward. Solo si no lo reproduce (consulta hecha después
+    de que se publique el settlement del propio día) se busca en los días
+    anteriores.
+
+    Nunca se acepta un cierre de más de `max_days_back` días: en un índice plano
+    un cierre de hace dos semanas puede reproducir el forward por casualidad,
+    alarga el DTE y la IV se resuelve con una T falsa muy por debajo de la real
+    (STOXX: 8 % publicado frente a ~15 % de mercado, 2026-12-03: eligió el 5-nov
+    para un vencimiento a 16 días).
+    """
+
+    def _err(d: dt.date, close: float) -> dict:
+        t = max((expiry - d).days, 0) / 365.0
+        expected = close * np.exp((r - q) * t)
+        return {"session": d.isoformat(), "spot_close": round(close, 2),
+                "err": abs(forward - expected) / expected}
+
+    cand: list[tuple[dt.date, float]] = []
     for day, close in closes.items():
         try:
             d = dt.date.fromisoformat(day)
         except ValueError:
             continue
-        t = max((expiry - d).days, 0) / 365.0
-        if t <= 0:
+        if d >= expiry:
             continue
-        expected = close * np.exp((r - q) * t)
-        err = abs(forward - expected) / expected
-        if best is None or err < best["err"]:
-            best = {"session": day, "spot_close": round(close, 2), "err": err}
-    return best
+        if api_day is not None and (d > api_day or (api_day - d).days > max_days_back):
+            continue
+        cand.append((d, close))
+    if not cand:
+        return None
+
+    mejor: dict | None = None
+    if api_day is not None:
+        prev = previous_trading_day(api_day)
+        for d, close in cand:
+            if d == prev:
+                fit = _err(d, close)
+                if fit["err"] <= 0.01:
+                    return fit
+                mejor = fit          # último recurso: la sesión esperada
+    for d, close in sorted(cand, reverse=True):   # a igual error, la más reciente
+        fit = _err(d, close)
+        if mejor is None or fit["err"] < mejor["err"]:
+            mejor = fit
+    return mejor
 
 
 @dataclass
@@ -291,8 +331,9 @@ def snapshot_from_rows(
             f"Eurex no publica cadenas con settlement para {product} {contract.expiry.isoformat()}"
         )
 
-    # 1) sesión: la que reproduce el forward con su cierre
-    t_hint = max((contract.expiry - _api_day(api_date)).days, 1) / 365.0
+    # 1) sesión: la del último cierre publicado (día hábil anterior a la consulta)
+    api_day = _api_day(api_date)
+    t_hint = max((contract.expiry - api_day).days, 1) / 365.0
     forward = implied_forward(quotes, r, t_hint)
     if forward is None:
         raise EurexChainError(
@@ -306,13 +347,22 @@ def snapshot_from_rows(
     closes = closes if closes is not None else (
         _yahoo_closes(index, {index: contract.spec.yahoo_price}) if INFER_SESSION else {}
     )
-    fit = _infer_session(contract.expiry, forward, r, q, closes) if closes else None
+    fit = (
+        _infer_session(contract.expiry, forward, r, q, closes, api_day=api_day)
+        if closes
+        else None
+    )
     if fit and fit["err"] <= 0.01:
         session = dt.date.fromisoformat(fit["session"])
         spot = float(fit["spot_close"])
         inferred = True
+        if session < previous_trading_day(api_day):
+            warnings.append(
+                f"{index}: el settlement no es del día hábil anterior a la consulta "
+                f"({previous_trading_day(api_day).isoformat()}); se fecha en {session.isoformat()}"
+            )
     else:
-        session = previous_trading_day(_api_day(api_date))
+        session = previous_trading_day(api_day)
         spot = float(forward * np.exp(-(r - q) * max((contract.expiry - session).days, 1) / 365.0))
         warnings.append(
             f"{index}: sesión del settlement no verificada contra Yahoo"
